@@ -9,6 +9,12 @@
 #
 # `mint plan` validates every intent (fails closed on a malformed one) and
 # previews the next version + changelog. It exits 0 when there are no intents.
+#
+# `mint check` fails when deno.json / jsr.json / package.json disagree on the
+# version, or when CHANGELOG.md has no entry for it. A repo with no CHANGELOG.md
+# passes that second half.
+#
+# `uses:` picks this file and `ref` picks the mint it runs. Move them together.
 name: version (reusable)
 
 on:
@@ -46,3 +52,10 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: mint plan (validate intents + preview next version)
         run: node .mint/mint.mjs plan --dir "${{ github.workspace }}/${{ inputs.dir }}"
+      - name: mint check (manifests agree, CHANGELOG has the version)
+        run: |
+          if ! node .mint/mint.mjs --help | grep -qw check; then
+            echo "::error::the mint at 'ref' is older than this workflow and has no 'mint check'. Set 'ref' to the same tag or commit as 'uses:'."
+            exit 1
+          fi
+          node .mint/mint.mjs check

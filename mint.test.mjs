@@ -179,8 +179,8 @@ test("DSSE pre-authentication encoding wraps the canonical statement", () => {
 });
 
 // ── CLI manifest handling: mint reads/bumps deno.json, not just package.json (#13)
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -210,6 +210,98 @@ test("mint version bumps a deno.json-only repo (#13)", () => {
 test("mint version still bumps a jsr.json / package.json repo", () => {
   assert.equal(bumpIn("jsr.json"), "0.2.0");
   assert.equal(bumpIn("package.json"), "0.2.0");
+});
+
+// --- mint check: a hand-edited version must not pass version.yml ------------
+//
+// Every sample runs the `run:` blocks out of version.yml itself, in order, from
+// a caller directory with mint at `.mint`. That is what a caller gets, so
+// dropping the step from the workflow fails these as surely as breaking the verb.
+const MINT_DIR = fileURLToPath(new URL(".", import.meta.url));
+
+function versionYml(files, { mint = MINT_DIR } = {}) {
+  const src = readFileSync(new URL("./.github/workflows/version.yml", import.meta.url), "utf8");
+  const steps = src.split(/^      - /m).slice(1).filter((s) => /^        run:/m.test(s) && !s.includes("npm ci"));
+  const d = mkdtempSync(join(tmpdir(), "mint-check-"));
+  try {
+    symlinkSync(mint, join(d, ".mint"));
+    for (const [name, body] of Object.entries(files)) {
+      writeFileSync(join(d, name), typeof body === "string" ? body : JSON.stringify(body));
+    }
+    let out = "";
+    for (const step of steps) {
+      const script = step
+        .slice(step.search(/^        run:/m))
+        .replace(/^        run: (\|\n)?/, "")
+        .replaceAll("${{ github.workspace }}", d)
+        .replaceAll("${{ inputs.dir }}", ".release");
+      const r = spawnSync("bash", ["-e", "-c", script], { cwd: d, encoding: "utf8" });
+      out += r.stdout + r.stderr;
+      if (r.status !== 0) return { ok: false, out, files: readdirSync(d) };
+    }
+    return { ok: true, out, files: readdirSync(d) };
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+}
+
+const v = (version, extra = {}) => ({ name: "@x/y", version, ...extra });
+const log = (...versions) => "# Changelog\n" + versions.map((x) => `\n## ${x}\n\n- a change\n`).join("");
+
+for (const [name, files, why] of [
+  ["jsr.json and package.json disagree", { "jsr.json": v("0.4.0"), "package.json": v("0.3.0"), "CHANGELOG.md": log("0.4.0", "0.3.0") }, /manifests disagree.*jsr\.json has "0\.4\.0", package\.json has "0\.3\.0"/],
+  ["deno.json and jsr.json disagree", { "deno.json": v("0.4.0"), "jsr.json": v("0.4.1"), "CHANGELOG.md": log("0.4.1", "0.4.0") }, /manifests disagree/],
+  ["a private package.json is left behind", { "jsr.json": v("0.4.0"), "package.json": v("0.3.0", { private: true }) }, /manifests disagree/],
+  ["the entry is missing", { "package.json": v("0.4.0"), "CHANGELOG.md": log("0.3.0") }, /no `## <version>` entry for "0\.4\.0"/],
+  ["the changelog is only a header", { "package.json": v("0.4.0"), "CHANGELOG.md": "# Changelog\n" }, /no `## <version>` entry/],
+  ["only 0.4.01 is there, not 0.4.0", { "package.json": v("0.4.0"), "CHANGELOG.md": log("0.4.01") }, /no `## <version>` entry/],
+  ["only 0.4.0-rc.1 is there, not 0.4.0", { "package.json": v("0.4.0"), "CHANGELOG.md": log("0.4.0-rc.1") }, /no `## <version>` entry/],
+  ["only 0.4.0 is there, not 0.4.0-rc.1", { "package.json": v("0.4.0-rc.1"), "CHANGELOG.md": log("0.4.0") }, /no `## <version>` entry/],
+  ["the version is only mentioned in a bullet", { "package.json": v("0.4.0"), "CHANGELOG.md": log("0.3.0") + "- before 0.4.0\n" }, /no `## <version>` entry/],
+]) {
+  test(`version.yml refuses: ${name}`, () => {
+    const r = versionYml(files);
+    assert.equal(r.ok, false, r.out);
+    assert.match(r.out, why);
+  });
+}
+
+for (const [name, files] of [
+  ["all three manifests agree and the entry is there", { "deno.json": v("0.4.0"), "jsr.json": v("0.4.0"), "package.json": v("0.4.0"), "CHANGELOG.md": log("0.4.0 — 2026-01-01", "0.3.0") }],
+  ["one manifest", { "package.json": v("0.4.0"), "CHANGELOG.md": log("0.4.0") }],
+  ["a manifest without a version is no disagreement", { "deno.json": { tasks: {} }, "package.json": v("0.4.0"), "CHANGELOG.md": log("0.4.0") }],
+  ["a prerelease with its own entry", { "package.json": v("0.4.0-rc.1"), "CHANGELOG.md": log("0.4.0-rc.1", "0.3.0") }],
+  ["a private package with its entry", { "package.json": v("0.4.0", { private: true }), "CHANGELOG.md": log("0.4.0") }],
+  ["a CRLF changelog", { "package.json": v("0.4.0"), "CHANGELOG.md": log("0.4.0").replaceAll("\n", "\r\n") }],
+  ["no CHANGELOG.md", { "package.json": v("0.4.0") }],
+  ["never released: the 0.0.0 seed, with an empty changelog", { "package.json": v("0.0.0"), "CHANGELOG.md": "# Changelog\n" }],
+]) {
+  test(`version.yml accepts: ${name}`, () => {
+    const r = versionYml(files);
+    assert.equal(r.ok, true, r.out);
+  });
+}
+
+test("version.yml: manifest text is neither run by the shell nor printed as a workflow command", () => {
+  const r = versionYml({ "jsr.json": v("0.4.0"), "package.json": v("$(touch pwned)`touch pwned`\n::warning::forged") });
+  assert.equal(r.ok, false);
+  assert.match(r.out, /manifests disagree/);
+  assert.doesNotMatch(r.out, /^::warning::/m);
+  assert.ok(!r.files.includes("pwned"));
+});
+
+// Several callers let `uses:` move while `ref` stays on an old tag. That mint has
+// no `check`, and the guard must say so rather than pass, or print usage.
+test("version.yml: a `ref` older than `mint check` is refused by name", () => {
+  const old = mkdtempSync(join(tmpdir(), "mint-old-"));
+  try {
+    writeFileSync(join(old, "mint.mjs"), 'console.log("mint <plan | version | release | attest>");\n');
+    const r = versionYml({ "package.json": v("0.4.0") }, { mint: old });
+    assert.equal(r.ok, false);
+    assert.match(r.out, /::error::the mint at 'ref' is older than this workflow/);
+  } finally {
+    rmSync(old, { recursive: true, force: true });
+  }
 });
 
 // --- release-cut.yml: the two halves of one allow-list must agree -----------

@@ -33,10 +33,16 @@ Then:
 mint plan      # preview: 0.6.1 → 0.7.0 (minor) + the changelog entry
 mint version   # apply: bump package.json + lockfile, prepend CHANGELOG.md, consume intents
 mint release   # cut the v<version> tag + emit release provenance (CI keyless-signs it)
+mint check     # fail if manifests disagree, or CHANGELOG.md lacks the current version
 ```
 
 `mint plan --json` emits the machine-readable plan. `--date YYYY-MM-DD` pins the
 changelog date (the pure core never reads the clock; the CLI injects it).
+
+`mint check` catches a version edited by hand instead of through `mint version`;
+the reusable `version.yml` runs it on every PR. A manifest without a `version` is
+skipped, a `private` one is not. With no `CHANGELOG.md`, or at the seed version
+`0.0.0`, no entry is required.
 
 ## First release
 

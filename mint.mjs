@@ -6,7 +6,7 @@
 //   mint version [--dir .release] [--date YYYY-MM-DD]            apply: bump manifest + CHANGELOG, consume intents
 //   mint release [--dry-run] [--no-push] [--no-attest]           cut the v<version> tag + emit release provenance
 //   mint attest  [--out <path>]                                  (re)emit the in-toto release Statement (CI signs it)
-//
+//   mint check                                                   fail if manifests disagree or CHANGELOG lacks the version
 // A verbspec-typed CLI/MCP surface (mirroring string-audit's audit.mjs/mcp.mjs)
 // is a follow-up; this skeleton wires the verbs directly against the Zod core.
 import { readFile, writeFile, unlink } from "node:fs/promises";
@@ -238,7 +238,47 @@ async function cmdRelease() {
   console.log(`Next: release.yml keyless-signs the statement (cosign, OIDC) + attaches it to the GitHub release. Verify with \`cosign verify-blob\` / \`gh attestation verify\`.`);
 }
 
-const COMMANDS = { plan: cmdPlan, version: cmdVersion, release: cmdRelease, attest: cmdAttest };
+// Refuse the two states a hand-edited version leaves behind and `mint version`
+// never does: manifests that disagree, and a version with no changelog entry.
+// The entry test is changelogEntry, the one `mint release` applies, so the two
+// cannot differ on what counts as an entry. Manifest text is printed JSON-quoted:
+// it is the caller's, and a raw newline could forge a workflow command.
+async function cmdCheck() {
+  const refuse = (why) => { console.error(`mint check: ${why}`); process.exit(1); };
+  const version = await currentVersion();
+
+  // `private: true` earns no pass: `mint version` bumps those manifests too. A
+  // manifest with no version claims nothing, so it cannot disagree.
+  const declared = [];
+  for (const path of MANIFESTS) {
+    try {
+      const m = await readJson(path);
+      if (m.version) declared.push({ path, version: m.version });
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+  }
+  if (declared.some((d) => d.version !== version)) {
+    refuse(`manifests disagree on the version: ${declared.map((d) => `${d.path} has ${JSON.stringify(d.version)}`).join(", ")}. Set them to the same version; \`mint version\` keeps them in step.`);
+  }
+
+  // No file is not a missing entry: a repo that has yet to release has none, and
+  // `mint version` creates it. `mint release` still refuses to cut without one.
+  let changelog;
+  try { changelog = await readFile("CHANGELOG.md", "utf8"); }
+  catch (e) {
+    if (e.code !== "ENOENT") throw e;
+    console.log(`mint check: ${JSON.stringify(version)} in ${declared.length} manifest(s); no CHANGELOG.md, so no entry to check.`);
+    return;
+  }
+  // 0.0.0 is the documented seed for a first release, never itself released.
+  if (version !== "0.0.0" && !changelogEntry(changelog, version)) {
+    refuse(`CHANGELOG.md has no \`## <version>\` entry for ${JSON.stringify(version)}. Do not bump by hand: restore the version and add a .release/ intent, and \`mint version\` writes both. If this version is already released, add its entry.`);
+  }
+  console.log(`mint check: ${JSON.stringify(version)} in ${declared.length} manifest(s) and CHANGELOG.md agree.`);
+}
+
+const COMMANDS = { plan: cmdPlan, version: cmdVersion, release: cmdRelease, attest: cmdAttest, check: cmdCheck };
 
 if (!cmd || cmd === "--help" || cmd === "-h" || !COMMANDS[cmd]) {
   const known = Object.keys(COMMANDS).join(" | ");
